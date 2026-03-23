@@ -1055,15 +1055,18 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
             if (paragraph.text is None or len(paragraph.text.strip()) == 0) and len(
                 text
             ) > 0:
-                # Standalone equation
+                # Standalone equation(s) - create separate formula items for each equation
                 level = self._get_level()
-                t1 = doc.add_text(
-                    label=DocItemLabel.FORMULA,
-                    parent=self.parents[level - 1],
-                    text=text.replace("<eq>", "").replace("</eq>", ""),
-                    content_layer=self.content_layer,
-                )
-                elem_ref.append(t1.get_ref())
+                for eq in equations:
+                    eq_text = eq.replace("<eq>", "").replace("</eq>", "").strip()
+                    if eq_text:
+                        t1 = doc.add_text(
+                            label=DocItemLabel.FORMULA,
+                            parent=self.parents[level - 1],
+                            text=eq_text,
+                            content_layer=self.content_layer,
+                        )
+                        elem_ref.append(t1.get_ref())
             else:
                 # Inline equation
                 level = self._get_level()
@@ -1511,8 +1514,13 @@ class MsWordDocumentBackend(DeclarativeDocumentBackend):
                 provs_in_cell: list[RefItem] = []
                 rich_table_cell: bool = self._is_rich_table_cell(cell)
 
+                # Save parent state before processing rich cell content
+                # to prevent table cell content from affecting the document hierarchy
+                original_parents = self.parents.copy()
                 if rich_table_cell:
                     _, provs_in_cell = self._walk_linear(cell._element, doc)
+                # Restore parent state after processing rich cell content
+                self.parents = original_parents
                 _log.debug(f"Table cell {row_idx},{col_idx} rich? {rich_table_cell}")
 
                 if len(provs_in_cell) > 0:
