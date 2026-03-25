@@ -772,6 +772,98 @@ def test_latex_figure_environment():
     assert len(captions) >= 1
 
 
+def test_latex_tikzpicture_atomic_capture():
+    latex_content = rb"""
+    \documentclass{article}
+    \begin{document}
+    Before.
+    \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+    \node at (0.5,0.5) {A};
+    \end{tikzpicture}
+    After.
+    \end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
+    doc = backend.convert()
+
+    figure_groups = [g for g in doc.groups if g.name == "figure"]
+    code_items = [t for t in doc.texts if t.label == DocItemLabel.CODE]
+
+    assert len(figure_groups) >= 1
+    assert len(code_items) >= 1
+    assert any("\\begin{tikzpicture}" in c.text for c in code_items)
+    assert any("\\end{tikzpicture}" in c.text for c in code_items)
+    non_code_text = " ".join(t.text for t in doc.texts if t.label != DocItemLabel.CODE)
+    assert "Before" in non_code_text
+    assert "After" in non_code_text
+
+
+def test_latex_tikzpicture_nested_atomic_capture():
+    latex_content = rb"""
+    \documentclass{article}
+    \begin{document}
+    \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+    \begin{tikzpicture}
+    \draw (2,2) -- (3,3);
+    \end{tikzpicture}
+    \end{tikzpicture}
+    \end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
+    doc = backend.convert()
+
+    code_items = [t for t in doc.texts if t.label == DocItemLabel.CODE]
+    assert len(code_items) >= 1
+    captured = "\n".join(t.text for t in code_items)
+    assert captured.count("\\begin{tikzpicture}") >= 2
+    assert captured.count("\\end{tikzpicture}") >= 2
+
+
+def test_latex_tikzpicture_unclosed_warns_and_falls_back(caplog):
+    latex_content = rb"""
+    \documentclass{article}
+    \begin{document}
+    \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+    \end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    with caplog.at_level(
+        "WARNING", logger="docling.backend.latex.handlers.environments"
+    ):
+        backend = LatexDocumentBackend(
+            in_doc=in_doc, path_or_stream=BytesIO(latex_content)
+        )
+        doc = backend.convert()
+
+    assert any(
+        "tikzpicture extraction failed" in record.message for record in caplog.records
+    )
+    assert not any(t.label == DocItemLabel.CODE for t in doc.texts)
+    md = doc.export_to_markdown()
+    assert "(0,0)" in md
+    assert "(1,1)" in md
+
+
 def test_latex_is_valid():
     """Test is_valid method"""
     # Valid document
