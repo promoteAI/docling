@@ -833,6 +833,53 @@ def test_latex_tikzpicture_nested_atomic_capture():
     assert captured.count("\\end{tikzpicture}") >= 2
 
 
+def test_latex_tikzpicture_inside_figure_does_not_nest_figure_group():
+    latex_content = rb"""
+    \documentclass{article}
+    \begin{document}
+    \begin{figure}
+    \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+    \end{tikzpicture}
+    \end{figure}
+    \end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
+    doc = backend.convert()
+
+    figure_groups = [g for g in doc.groups if g.name == "figure"]
+    assert len(figure_groups) == 1
+
+
+def test_latex_tikzpicture_end_with_whitespace_is_atomic():
+    latex_content = rb"""
+    \documentclass{article}
+    \begin{document}
+    \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+    \end { tikzpicture }
+    \end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
+    doc = backend.convert()
+
+    code_items = [t for t in doc.texts if t.label == DocItemLabel.CODE]
+    assert len(code_items) >= 1
+    assert any("\\end { tikzpicture }" in item.text for item in code_items)
+
+
 def test_latex_tikzpicture_unclosed_warns_and_falls_back(caplog):
     latex_content = rb"""
     \documentclass{article}
