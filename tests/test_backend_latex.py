@@ -864,6 +864,79 @@ def test_latex_tikzpicture_unclosed_warns_and_falls_back(caplog):
     assert "(1,1)" in md
 
 
+def test_latex_tikzpicture_fallback_preserves_text_label(monkeypatch):
+    latex_content = b"""
+    \\documentclass{article}
+    \\begin{document}
+    test
+    \\end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
+
+    class DummyNode:
+        def __init__(self):
+            self.nodelist = []
+
+    captured = {"label": None}
+
+    def fake_extract(_node):
+        return None
+
+    def fake_process_nodes(nodes, doc, parent, formatting, text_label):
+        captured["label"] = text_label
+
+    monkeypatch.setattr(backend, "_extract_tikzpicture_atomic", fake_extract)
+    monkeypatch.setattr(backend, "_process_nodes", fake_process_nodes)
+
+    backend._process_tikzpicture(
+        DummyNode(),
+        DoclingDocument(name="dummy"),
+        text_label=DocItemLabel.LIST_ITEM,
+    )
+
+    assert captured["label"] == DocItemLabel.LIST_ITEM
+
+
+def test_latex_tikz_validate_depth_guard_and_arg_recursion():
+    latex_content = b"""
+    \\documentclass{article}
+    \\begin{document}
+    test
+    \\end{document}
+    """
+    in_doc = InputDocument(
+        path_or_stream=BytesIO(latex_content),
+        format=InputFormat.LATEX,
+        backend=LatexDocumentBackend,
+        filename="test.tex",
+    )
+    backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
+
+    assert backend._validate_tikz_nodelist([], depth=51) is False
+
+    class DummyArg:
+        def __init__(self, nodelist):
+            self.nodelist = nodelist
+
+    class DummyArgData:
+        def __init__(self, argnlist):
+            self.argnlist = argnlist
+
+    class DummyNode:
+        def __init__(self, nodeargd=None, nodelist=None):
+            self.nodeargd = nodeargd
+            self.nodelist = nodelist
+
+    node = DummyNode(nodeargd=DummyArgData([DummyArg([])]), nodelist=[])
+    assert backend._validate_tikz_nodelist([node], depth=0) is True
+
+
 def test_latex_is_valid():
     """Test is_valid method"""
     # Valid document
