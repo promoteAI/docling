@@ -16,6 +16,7 @@ from .verify_utils import verify_document, verify_export
 
 GENERATE = GEN_TEST_DATA
 LATEX_DATA_DIR = Path("./tests/data/latex/")
+HAS_PICTURE_CODE_META = "code" in PictureMeta.model_fields
 
 
 def test_latex_basic_conversion():
@@ -794,23 +795,30 @@ def test_latex_tikzpicture_atomic_capture():
     backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
     doc = backend.convert()
 
-    tikz_pictures = [
-        p
-        for p in doc.pictures
-        if p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
-    ]
-    assert len(tikz_pictures) >= 1
-    assert any(
-        "\\begin{tikzpicture}" in p.meta.code.text
-        for p in tikz_pictures
-        if p.meta and p.meta.code
-    )
-    assert any(
-        "\\end{tikzpicture}" in p.meta.code.text
-        for p in tikz_pictures
-        if p.meta and p.meta.code
-    )
-    non_code_text = " ".join(t.text for t in doc.texts)
+    if HAS_PICTURE_CODE_META:
+        tikz_pictures = [
+            p
+            for p in doc.pictures
+            if p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
+        ]
+        assert len(tikz_pictures) >= 1
+        assert any(
+            "\\begin{tikzpicture}" in p.meta.code.text
+            for p in tikz_pictures
+            if p.meta and p.meta.code
+        )
+        assert any(
+            "\\end{tikzpicture}" in p.meta.code.text
+            for p in tikz_pictures
+            if p.meta and p.meta.code
+        )
+        non_code_text = " ".join(t.text for t in doc.texts)
+    else:
+        code_items = [t for t in doc.texts if t.label == DocItemLabel.CODE]
+        assert len(code_items) >= 1
+        assert any("\\begin{tikzpicture}" in c.text for c in code_items)
+        assert any("\\end{tikzpicture}" in c.text for c in code_items)
+        non_code_text = " ".join(t.text for t in doc.texts if t.label != DocItemLabel.CODE)
 
     assert "Before" in non_code_text
     assert "After" in non_code_text
@@ -837,15 +845,20 @@ def test_latex_tikzpicture_nested_atomic_capture():
     backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
     doc = backend.convert()
 
-    tikz_pictures = [
-        p
-        for p in doc.pictures
-        if p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
-    ]
-    assert len(tikz_pictures) >= 1
-    captured = "\n".join(
-        p.meta.code.text for p in tikz_pictures if p.meta and p.meta.code
-    )
+    if HAS_PICTURE_CODE_META:
+        tikz_pictures = [
+            p
+            for p in doc.pictures
+            if p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
+        ]
+        assert len(tikz_pictures) >= 1
+        captured = "\n".join(
+            p.meta.code.text for p in tikz_pictures if p.meta and p.meta.code
+        )
+    else:
+        code_items = [t for t in doc.texts if t.label == DocItemLabel.CODE]
+        assert len(code_items) >= 1
+        captured = "\n".join(t.text for t in code_items)
 
     assert captured.count("\\begin{tikzpicture}") >= 2
     assert captured.count("\\end{tikzpicture}") >= 2
@@ -893,17 +906,22 @@ def test_latex_tikzpicture_end_with_whitespace_is_atomic():
     backend = LatexDocumentBackend(in_doc=in_doc, path_or_stream=BytesIO(latex_content))
     doc = backend.convert()
 
-    tikz_pictures = [
-        p
-        for p in doc.pictures
-        if p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
-    ]
-    assert len(tikz_pictures) >= 1
-    assert any(
-        "\\end { tikzpicture }" in picture.meta.code.text
-        for picture in tikz_pictures
-        if picture.meta and picture.meta.code
-    )
+    if HAS_PICTURE_CODE_META:
+        tikz_pictures = [
+            p
+            for p in doc.pictures
+            if p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
+        ]
+        assert len(tikz_pictures) >= 1
+        assert any(
+            "\\end { tikzpicture }" in picture.meta.code.text
+            for picture in tikz_pictures
+            if picture.meta and picture.meta.code
+        )
+    else:
+        code_items = [t for t in doc.texts if t.label == DocItemLabel.CODE]
+        assert len(code_items) >= 1
+        assert any("\\end { tikzpicture }" in item.text for item in code_items)
 
 
 def test_latex_tikzpicture_unclosed_warns_and_falls_back(caplog):
@@ -931,10 +949,13 @@ def test_latex_tikzpicture_unclosed_warns_and_falls_back(caplog):
     assert any(
         "tikzpicture extraction failed" in record.message for record in caplog.records
     )
-    assert not any(
-        p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
-        for p in doc.pictures
-    )
+    if HAS_PICTURE_CODE_META:
+        assert not any(
+            p.meta and isinstance(p.meta, PictureMeta) and p.meta.code is not None
+            for p in doc.pictures
+        )
+    else:
+        assert not any(t.label == DocItemLabel.CODE for t in doc.texts)
     md = doc.export_to_markdown()
     assert "(0,0)" in md
     assert "(1,1)" in md
