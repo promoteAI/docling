@@ -818,7 +818,9 @@ def test_latex_tikzpicture_atomic_capture():
         assert len(code_items) >= 1
         assert any("\\begin{tikzpicture}" in c.text for c in code_items)
         assert any("\\end{tikzpicture}" in c.text for c in code_items)
-        non_code_text = " ".join(t.text for t in doc.texts if t.label != DocItemLabel.CODE)
+        non_code_text = " ".join(
+            t.text for t in doc.texts if t.label != DocItemLabel.CODE
+        )
 
     assert "Before" in non_code_text
     assert "After" in non_code_text
