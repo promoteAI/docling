@@ -1,3 +1,4 @@
+import re
 from io import BytesIO
 from pathlib import Path
 
@@ -1873,8 +1874,6 @@ def test_latex_nested_formatting_macros():
         assert expected in all_text, (
             f"[{description}] expected {repr(expected)} in output, got: {repr(all_text)}"
         )
-
-        import re
 
         leaked = re.findall(r"\\[a-zA-Z]+", all_text)
         assert not leaked, (
