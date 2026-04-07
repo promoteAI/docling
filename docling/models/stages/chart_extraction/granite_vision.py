@@ -1,12 +1,16 @@
 import logging
 import re
+import warnings
 from collections.abc import Iterable
 from io import StringIO
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional, cast
 
 import pandas as pd
+import torch
 from docling_core.types.doc import (
+    CodeLanguageLabel,
+    DescriptionMetaField,
     DoclingDocument,
     NodeItem,
     PictureClassificationMetaField,
@@ -16,6 +20,7 @@ from docling_core.types.doc import (
     TableData,
     TabularChartMetaField,
 )
+from docling_core.types.doc.document import CodeMetaField
 from PIL import Image
 from pydantic import BaseModel
 from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -31,6 +36,12 @@ _log = logging.getLogger(__name__)
 
 class ChartExtractionModelOptions(BaseModel):
     kind: Literal["chart_extraction"] = "chart_extraction"
+
+    chart2csv: bool = True  # prompt <chart2csv>      Chart to CSV with table with headers and numeric values
+    chart2code: bool = (
+        False  # prompt <chart2code>  Chart to Python code that recreates the chart
+    )
+    chart2summary: bool = False  # prompt <chart2summary>  Chart to summary with natural-language description of the chart
 
 
 class ChartExtractionModelGraniteVision(BaseItemAndImageEnrichmentModel):
@@ -80,10 +91,14 @@ class ChartExtractionModelGraniteVision(BaseItemAndImageEnrichmentModel):
 
             self._processor = AutoProcessor.from_pretrained(
                 artifacts_path,
+                trust_remote_code=True,
             )
             self._model_max_length = self._processor.tokenizer.model_max_length
             self._model = AutoModelForImageTextToText.from_pretrained(
-                artifacts_path, device_map=self.device
+                artifacts_path,
+                device_map=self.device,
+                dtype="auto",
+                trust_remote_code=True,
             )
             self._model.eval()
 
@@ -201,8 +216,6 @@ class ChartExtractionModelGraniteVision(BaseItemAndImageEnrichmentModel):
         ]
 
         # autoregressively complete prompt for batch
-        from typing import Any, cast
-
         output_ids = cast(Any, self._model).generate(
             **inputs,
             max_new_tokens=self._model_max_length,
@@ -373,6 +386,300 @@ class ChartExtractionModelGraniteVision(BaseItemAndImageEnrichmentModel):
         # Total rows equals DataFrame length in both cases:
         # with header: 1 header + (len(df) - 1) data rows = len(df)
         # without header: len(df) data rows
+        num_rows = len(df)
+        num_cols = len(df.columns)
+
+        return TableData(table_cells=table_cells, num_rows=num_rows, num_cols=num_cols)
+
+
+class ChartExtractionModelGraniteVisionV4(BaseItemAndImageEnrichmentModel):
+    SUPPORTED_CHART_TYPES = ["bar_chart", "pie_chart", "line_chart"]
+    _model_repo_folder = "ibm-granite--granite-4.0-3b-vision"
+    _model_repo_id = "ibm-granite/granite-4.0-3b-vision"
+    _model_repo_revision = "f0d034897bae1cd438c961c8c170a3a3089ebf01"
+
+    def __init__(
+        self,
+        enabled: bool,
+        artifacts_path: Optional[Path],
+        options: ChartExtractionModelOptions,
+        accelerator_options: AcceleratorOptions,
+    ):
+        """
+        Initializes the CodeFormulaModel with the given configuration.
+
+        Parameters
+        ----------
+        enabled : bool
+            True if the model is enabled, False otherwise.
+        artifacts_path : Path
+            Path to the directory containing the model artifacts.
+        options : CodeFormulaModelOptions
+            Configuration options for the model.
+        accelerator_options : AcceleratorOptions
+            Options specifying the device and number of threads for acceleration.
+        """
+        self.enabled = enabled
+        self.options = options
+
+        if self.enabled:
+            self.device = decide_device(
+                accelerator_options.device,
+                supported_devices=[AcceleratorDevice.CPU, AcceleratorDevice.CUDA],
+            )
+
+            if artifacts_path is None:
+                artifacts_path = self.download_models()
+            elif (artifacts_path / self._model_repo_folder).exists():
+                artifacts_path = artifacts_path / self._model_repo_folder
+            else:
+                _log.warning(
+                    f"Model artifacts not found at {artifacts_path / self._model_repo_folder}, they will be downloaded."
+                )
+
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=".*torch_dtype.*deprecated.*",
+                    category=UserWarning,
+                )
+                warnings.filterwarnings(
+                    "ignore",
+                    message=".*incorrect regex pattern.*",
+                    category=UserWarning,
+                )
+                self._processor = AutoProcessor.from_pretrained(
+                    artifacts_path,
+                    trust_remote_code=True,
+                )
+                self._model_max_length = self._processor.tokenizer.model_max_length
+                self._model = AutoModelForImageTextToText.from_pretrained(
+                    artifacts_path,
+                    device_map=self.device,
+                    dtype=torch.bfloat16,
+                    trust_remote_code=True,
+                )
+            cast(Any, self._model).merge_lora_adapters()
+            self._model.eval()
+
+    @staticmethod
+    def download_models(
+        local_dir: Optional[Path] = None,
+        force: bool = False,
+        progress: bool = False,
+    ) -> Path:
+        return download_hf_model(
+            repo_id=ChartExtractionModelGraniteVisionV4._model_repo_id,
+            # Let's pin it to a specific commit to reduce potential regression errors
+            revision=ChartExtractionModelGraniteVisionV4._model_repo_revision,
+            local_dir=local_dir,
+            force=force,
+            progress=progress,
+        )
+
+    def is_processable(self, doc: DoclingDocument, element: NodeItem) -> bool:
+        if not self.enabled:
+            return False
+
+        if not isinstance(element, PictureItem):
+            return False
+
+        if element.meta is None or not isinstance(element.meta, PictureMeta):
+            return False
+
+        if element.meta.classification is None or not isinstance(
+            element.meta.classification, PictureClassificationMetaField
+        ):
+            return False
+
+        main_pred = element.meta.classification.get_main_prediction()
+        return main_pred.class_name in self.SUPPORTED_CHART_TYPES
+
+    def __call__(
+        self,
+        doc: DoclingDocument,
+        element_batch: Iterable[ItemAndImageEnrichmentElement],
+    ) -> Iterable[NodeItem]:
+        if not self.enabled:
+            for element in element_batch:
+                yield element.item
+            return
+
+        images: List[Image.Image] = []
+        elements: List[PictureItem] = []
+        for el in element_batch:
+            elements.append(el.item)  # type: ignore[arg-type]
+            images.append(el.image)
+
+        active_prompts: list[str] = []
+        if self.options.chart2csv:
+            active_prompts.append("<chart2csv>")
+        if self.options.chart2summary:
+            active_prompts.append("<chart2summary>")
+        if self.options.chart2code:
+            active_prompts.append("<chart2code>")
+
+        if not active_prompts:
+            for item in elements:
+                yield item
+            return
+
+        # Flat batch: each image paired with each active prompt
+        batch_images = [img for img in images for _ in active_prompts]
+        batch_prompts = [prompt for _ in images for prompt in active_prompts]
+
+        conversations = [
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image"},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ]
+            for prompt in batch_prompts
+        ]
+        texts = [
+            self._processor.apply_chat_template(
+                conv, tokenize=False, add_generation_prompt=True
+            )
+            for conv in conversations
+        ]
+        inputs = self._processor(
+            text=texts,
+            images=batch_images,
+            return_tensors="pt",
+            padding=True,
+            do_pad=True,
+        ).to(self.device)
+
+        output_ids = cast(Any, self._model).generate(
+            **inputs,
+            max_new_tokens=self._model_max_length,
+            use_cache=True,
+        )
+
+        # Decode only the generated tokens, not the input prompt
+        output_texts = [
+            self._processor.decode(
+                output_ids[i, inputs["input_ids"].shape[1] :],
+                skip_special_tokens=True,
+            )
+            for i in range(len(batch_prompts))
+        ]
+
+        # Apply results to each element's PictureMeta
+        n_prompts = len(active_prompts)
+        for img_idx, item in enumerate(elements):
+            if not isinstance(item, PictureItem):
+                yield item
+                continue
+
+            if item.meta is None or not isinstance(item.meta, PictureMeta):
+                item.meta = PictureMeta()
+
+            for prompt_idx, prompt in enumerate(active_prompts):
+                result = output_texts[img_idx * n_prompts + prompt_idx]
+                _log.debug(f"chart extraction [{prompt}] image {img_idx}: {result}")
+                try:
+                    if prompt == "<chart2csv>":
+                        chart_df = self._extract_csv_to_dataframe(result)
+                        item.meta.tabular_chart = TabularChartMetaField(
+                            chart_data=self._dataframe_to_tabledata(chart_df)
+                        )
+                    elif prompt == "<chart2summary>":
+                        item.meta.description = DescriptionMetaField(text=result)
+                    elif prompt == "<chart2code>":
+                        code = self._extract_python_code(result)
+                        if code is not None:
+                            item.meta.code = CodeMetaField(
+                                text=code, language=CodeLanguageLabel.PYTHON
+                            )
+                except Exception as e:
+                    _log.error(f"Failed to process [{prompt}] for image {img_idx}: {e}")
+
+            yield item
+
+    def _extract_csv_to_dataframe(self, decoded_text: str) -> pd.DataFrame:
+        # decoded_text is already the raw generated output (no conversation wrapper)
+        csv_match = re.search(r"```csv\s*\n(.*?)\n```", decoded_text, re.DOTALL)
+        if not csv_match:
+            raise ValueError("No ```csv``` block found in model output")
+        csv_content = csv_match.group(1).strip()
+        try:
+            return pd.read_csv(StringIO(csv_content), header=None)
+        except Exception as e:
+            _log.error(f"Error parsing CSV: {e}")
+            _log.error(f"CSV content:\n{csv_content}")
+            raise
+
+    def _extract_python_code(self, decoded_text: str) -> Optional[str]:
+        python_match = re.search(r"```python\s*\n(.*?)\n```", decoded_text, re.DOTALL)
+        if not python_match:
+            return None
+        return python_match.group(1).strip()
+
+    def _is_numeric(self, value) -> bool:
+        if pd.isna(value):
+            return False
+        try:
+            float(value)
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    def _dataframe_to_tabledata(self, df: pd.DataFrame) -> TableData:
+        table_cells = []
+
+        first_row_is_header = False
+        if len(df) > 0:
+            first_row = df.iloc[0]
+            first_row_is_header = all(not self._is_numeric(val) for val in first_row)
+
+        if first_row_is_header:
+            for col_idx, value in enumerate(df.iloc[0]):
+                cell = TableCell(
+                    text=str(value),
+                    start_row_offset_idx=0,
+                    end_row_offset_idx=1,
+                    start_col_offset_idx=col_idx,
+                    end_col_offset_idx=col_idx + 1,
+                    row_span=1,
+                    col_span=1,
+                    column_header=True,
+                    row_header=False,
+                    row_section=False,
+                    fillable=False,
+                )
+                table_cells.append(cell)
+
+        data_df = df.iloc[1:] if first_row_is_header else df
+        row_offset = 1 if first_row_is_header else 0
+        for row_idx, (_idx, row) in enumerate(data_df.iterrows()):
+            for col_idx, value in enumerate(row):
+                if pd.isna(value):
+                    text = ""
+                else:
+                    text = str(value)
+
+                is_row_header = not self._is_numeric(value)
+
+                cell = TableCell(
+                    text=text,
+                    start_row_offset_idx=row_idx + row_offset,
+                    end_row_offset_idx=row_idx + row_offset + 1,
+                    start_col_offset_idx=col_idx,
+                    end_col_offset_idx=col_idx + 1,
+                    row_span=1,
+                    col_span=1,
+                    column_header=False,
+                    row_header=is_row_header,
+                    row_section=False,
+                    fillable=False,
+                )
+                table_cells.append(cell)
+
         num_rows = len(df)
         num_cols = len(df.columns)
 
