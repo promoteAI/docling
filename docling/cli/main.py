@@ -201,6 +201,65 @@ def show_external_plugins_callback(value: bool):
         raise typer.Exit()
 
 
+_PAGE_BREAK_SENTINEL = "\x00_DOCLING_PAGE_BREAK_\x00"
+
+
+def _has_dynamic_page_vars(placeholder: str) -> bool:
+    """Check if the placeholder string contains {prev_page} or {next_page} variables."""
+    return "{prev_page}" in placeholder or "{next_page}" in placeholder
+
+
+def _get_content_page_numbers(doc) -> list[int]:
+    """Extract sorted unique page numbers from document items with provenance.
+
+    This returns the actual page numbers (from doc item provenance) rather than
+    sequential indices, so that blank pages are correctly skipped in numbering.
+    """
+    seen: set[int] = set()
+    for item, _ in doc.iterate_items():
+        if hasattr(item, "prov") and item.prov:
+            seen.add(item.prov[0].page_no)
+    return sorted(seen)
+
+
+def _apply_dynamic_page_breaks(
+    file_path: Path,
+    placeholder: str,
+    content_page_numbers: list[int] | None = None,
+) -> None:
+    """Post-process a file to replace page break sentinels with formatted placeholders.
+
+    When the placeholder contains {prev_page} and/or {next_page} format variables,
+    each page break sentinel is replaced with the placeholder formatted with
+    the actual page numbers from the document.
+
+    Args:
+        file_path: Path to the file to process.
+        placeholder: The placeholder string with optional {prev_page}/{next_page} vars.
+        content_page_numbers: Sorted list of actual page numbers that have content.
+            When provided, uses these instead of sequential counting to handle
+            documents with blank pages correctly.
+    """
+    text = file_path.read_text(encoding="utf-8")
+    parts = text.split(_PAGE_BREAK_SENTINEL)
+    if len(parts) <= 1:
+        return
+    result = [parts[0]]
+    for i, part in enumerate(parts[1:]):
+        if content_page_numbers is not None and i + 1 < len(content_page_numbers):
+            prev_page = content_page_numbers[i]
+            next_page = content_page_numbers[i + 1]
+        else:
+            prev_page = i + 1
+            next_page = i + 2
+        formatted = placeholder.replace("{prev_page}", str(prev_page)).replace(
+            "{next_page}", str(next_page)
+        )
+        result.append(formatted)
+        result.append(part)
+    file_path.write_text("".join(result), encoding="utf-8")
+
+
 def export_documents(
     conv_results: Iterable[ConversionResult],
     output_dir: Path,
@@ -216,6 +275,7 @@ def export_documents(
     print_timings: bool,
     export_timings: bool,
     image_export_mode: ImageRefMode,
+    page_break_placeholder: str | None = None,
 ):
     success_count = 0
     failure_count = 0
@@ -224,6 +284,13 @@ def export_documents(
         if conv_res.status == ConversionStatus.SUCCESS:
             success_count += 1
             doc_filename = conv_res.input.file.stem
+
+            # Pre-compute content page numbers for dynamic page breaks
+            content_page_numbers = None
+            if page_break_placeholder is not None and _has_dynamic_page_vars(
+                page_break_placeholder
+            ):
+                content_page_numbers = _get_content_page_numbers(conv_res.document)
 
             # Export JSON format:
             if export_json:
@@ -279,19 +346,42 @@ def export_documents(
             if export_txt:
                 fname = output_dir / f"{doc_filename}.txt"
                 _log.info(f"writing TXT output to {fname}")
+                use_dynamic = (
+                    page_break_placeholder is not None
+                    and _has_dynamic_page_vars(page_break_placeholder)
+                )
                 conv_res.document.save_as_markdown(
                     filename=fname,
                     strict_text=True,
                     image_mode=ImageRefMode.PLACEHOLDER,
+                    page_break_placeholder=(
+                        _PAGE_BREAK_SENTINEL if use_dynamic else page_break_placeholder
+                    ),
                 )
+                if use_dynamic:
+                    _apply_dynamic_page_breaks(
+                        fname, page_break_placeholder, content_page_numbers
+                    )
 
             # Export Markdown format:
             if export_md:
                 fname = output_dir / f"{doc_filename}.md"
                 _log.info(f"writing Markdown output to {fname}")
-                conv_res.document.save_as_markdown(
-                    filename=fname, image_mode=image_export_mode
+                use_dynamic = (
+                    page_break_placeholder is not None
+                    and _has_dynamic_page_vars(page_break_placeholder)
                 )
+                conv_res.document.save_as_markdown(
+                    filename=fname,
+                    image_mode=image_export_mode,
+                    page_break_placeholder=(
+                        _PAGE_BREAK_SENTINEL if use_dynamic else page_break_placeholder
+                    ),
+                )
+                if use_dynamic:
+                    _apply_dynamic_page_breaks(
+                        fname, page_break_placeholder, content_page_numbers
+                    )
 
             # Export Document Tags format:
             if export_doctags:
@@ -426,6 +516,13 @@ def convert(  # noqa: C901
             help="Image export mode for image-capable document outputs (JSON, YAML, HTML, HTML split-page, and Markdown). Text, DocTags, and WebVTT outputs do not export images. With `placeholder`, only the position of the image is marked in the output. In `embedded` mode, the image is embedded as base64 encoded string. In `referenced` mode, the image is exported in PNG format and referenced from the main exported document.",
         ),
     ] = ImageRefMode.EMBEDDED,
+    page_break_placeholder: Annotated[
+        str | None,
+        typer.Option(
+            ...,
+            help="Specify a custom page break placeholder string for Markdown and Text exports. When set, this string is inserted between pages in the output. Supports {prev_page} and {next_page} format variables for dynamic page numbers. Examples: '---', '<!-- page-break -->', '---\\n*[Page {next_page}]*\\n---'.",
+        ),
+    ] = None,
     pipeline: Annotated[
         ProcessingPipeline,
         typer.Option(..., help="Choose the pipeline to process PDF or image files."),
@@ -968,6 +1065,7 @@ def convert(  # noqa: C901
             print_timings=profiling,
             export_timings=save_profiling,
             image_export_mode=image_export_mode,
+            page_break_placeholder=page_break_placeholder,
         )
 
         end_time = time.time() - start_time
